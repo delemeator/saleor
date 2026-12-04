@@ -22,7 +22,7 @@ from ..core.exceptions import (
     ProductNotPublished,
 )
 from ..core.prices import quantize_price
-from ..core.taxes import zero_taxed_money
+from ..core.taxes import zero_money, zero_taxed_money
 from ..core.utils.metadata_manager import (
     MetadataItemCollection,
     MetadataType,
@@ -580,16 +580,17 @@ def _get_shipping_voucher_discount_for_checkout(
     if not is_shipping_required(lines):
         msg = "Your order does not require shipping."
         raise NotApplicable(msg)
-    shipping_method = checkout_info.get_delivery_method_info().delivery_method
-    if not shipping_method:
-        msg = "Please select a delivery method first."
-        raise NotApplicable(msg)
-
     # check if voucher is limited to specified countries
     if address:
         if voucher.countries and address.country.code not in voucher.countries:
             msg = "This offer is not valid in your country."
             raise NotApplicable(msg)
+
+    shipping_method = checkout_info.get_delivery_method_info().delivery_method
+    if not shipping_method:
+        # Accept the voucher before a delivery method is chosen; the discount is
+        # recalculated when the delivery method is assigned to the checkout.
+        return zero_money(checkout_info.checkout.currency)
 
     shipping_price = base_calculations.base_checkout_undiscounted_delivery_price(
         checkout_info=checkout_info, lines=lines
@@ -784,7 +785,7 @@ def recalculate_checkout_discount(
             checkout_info,
             lines,
         )
-        if discount:
+        if discount is not None:
             subtotal = base_calculations.base_checkout_subtotal(
                 lines,
                 checkout_info.channel,

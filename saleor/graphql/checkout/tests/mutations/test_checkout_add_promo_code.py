@@ -1218,6 +1218,77 @@ def test_checkout_add_gift_card_without_checkout_email_used_by_other_user(
     assert data["checkout"]["giftCards"][0]["last4CodeChars"] == gift_card.display_code
 
 
+MUTATION_CHECKOUT_DELIVERY_METHOD_UPDATE = """
+    mutation($id: ID, $deliveryMethodId: ID) {
+        checkoutDeliveryMethodUpdate(id: $id, deliveryMethodId: $deliveryMethodId) {
+            errors {
+                field
+                message
+                code
+            }
+            checkout {
+                voucherCode
+                discount {
+                    amount
+                }
+            }
+        }
+    }
+"""
+
+
+def test_checkout_add_free_shipping_voucher_before_delivery_method_selected(
+    api_client,
+    checkout_with_item,
+    voucher_free_shipping,
+    shipping_method,
+    address_usa,
+):
+    # given
+    checkout = checkout_with_item
+    checkout.shipping_address = address_usa
+    checkout.save(update_fields=["shipping_address"])
+    assert checkout.shipping_method is None
+
+    shipping_price = shipping_method.channel_listings.get(
+        channel=checkout.channel
+    ).price
+    assert shipping_price.amount > 0
+    checkout_id = to_global_id_or_none(checkout)
+    voucher_code = voucher_free_shipping.code
+
+    # when
+    add_promo_data = _mutate_checkout_add_promo_code(
+        api_client, {"id": checkout_id, "promoCode": voucher_code}
+    )
+
+    # then
+    assert add_promo_data["errors"] == []
+    assert add_promo_data["checkout"]["voucherCode"] == voucher_code
+    assert add_promo_data["checkout"]["discount"]["amount"] == 0
+
+    # when
+    response = api_client.post_graphql(
+        MUTATION_CHECKOUT_DELIVERY_METHOD_UPDATE,
+        {
+            "id": checkout_id,
+            "deliveryMethodId": graphene.Node.to_global_id(
+                "ShippingMethod", shipping_method.pk
+            ),
+        },
+    )
+    delivery_data = get_graphql_content(response)["data"][
+        "checkoutDeliveryMethodUpdate"
+    ]
+
+    # then
+    assert delivery_data["errors"] == []
+    assert delivery_data["checkout"]["voucherCode"] == voucher_code
+    assert delivery_data["checkout"]["discount"]["amount"] == shipping_price.amount
+    checkout.refresh_from_db()
+    assert checkout.discount == shipping_price
+
+
 @pytest.mark.parametrize("shipping_price", [12, 10, 5])
 def test_checkout_add_free_shipping_voucher_do_not_invalidate_shipping_method(
     shipping_price,

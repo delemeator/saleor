@@ -1261,7 +1261,7 @@ def test_get_discount_for_checkout_shipping_voucher_limited_countries(
         )
 
 
-def test_get_discount_for_checkout_shipping_voucher_not_applicable_missing_delivery(
+def test_get_discount_for_checkout_shipping_voucher_zero_when_missing_delivery(
     checkout_with_items,
 ):
     # given
@@ -1283,16 +1283,80 @@ def test_get_discount_for_checkout_shipping_voucher_not_applicable_missing_deliv
     checkout_info = fetch_checkout_info(checkout_with_items, lines, manager)
 
     # when
+    discount = get_voucher_discount_for_checkout(
+        manager,
+        voucher,
+        checkout_info,
+        lines,
+        checkout_with_items.shipping_address,
+    )
+
+    # then
+    assert discount == zero_money(checkout_with_items.currency)
+
+
+def test_get_discount_for_checkout_shipping_voucher_wrong_country_missing_delivery(
+    checkout_with_items, address
+):
+    # given
+    voucher = Voucher.objects.create(
+        type=VoucherType.SHIPPING,
+        discount_value_type=DiscountValueType.FIXED,
+        countries=["DE"],
+    )
+    VoucherCode.objects.create(code="unique", voucher=voucher)
+    VoucherChannelListing.objects.create(
+        voucher=voucher,
+        channel=checkout_with_items.channel,
+        discount=Money(10, checkout_with_items.currency),
+    )
+    checkout_with_items.shipping_address = address
+    checkout_with_items.save(update_fields=["shipping_address"])
+    assert checkout_with_items.shipping_method is None
+    assert address.country.code not in voucher.countries
+
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout_with_items)
+    checkout_info = fetch_checkout_info(checkout_with_items, lines, manager)
+
+    # when
     with pytest.raises(NotApplicable) as e:
         get_voucher_discount_for_checkout(
             manager,
             voucher,
             checkout_info,
             lines,
-            checkout_with_items.shipping_address,
+            address,
         )
+
     # then
-    assert str(e.value) == "Please select a delivery method first."
+    assert str(e.value) == "This offer is not valid in your country."
+
+
+def test_recalculate_checkout_discount_shipping_voucher_resets_discount_without_delivery(
+    checkout_with_item, voucher_free_shipping, address_usa
+):
+    # given
+    checkout = checkout_with_item
+    checkout.shipping_address = address_usa
+    checkout.voucher_code = voucher_free_shipping.code
+    checkout.discount_amount = Decimal(10)
+    checkout.save(
+        update_fields=["shipping_address", "voucher_code", "discount_amount"]
+    )
+    assert checkout.shipping_method is None
+
+    manager = get_plugins_manager(allow_replica=False)
+    lines, _ = fetch_checkout_lines(checkout)
+    checkout_info = fetch_checkout_info(checkout, lines, manager)
+
+    # when
+    recalculate_checkout_discount(manager, checkout_info, lines)
+
+    # then
+    checkout.refresh_from_db()
+    assert checkout.voucher_code == voucher_free_shipping.code
+    assert checkout.discount == zero_money(checkout.currency)
 
 
 def test_get_discount_for_checkout_shipping_voucher_not_applicable_delivery_not_required(
@@ -1892,14 +1956,20 @@ def test_recalculate_checkout_discount_free_shipping_subtotal_bigger_than_shippi
 def test_recalculate_checkout_discount_free_shipping_for_checkout_without_shipping(
     checkout_with_voucher_percentage, voucher_free_shipping
 ):
+    # given
     checkout = checkout_with_voucher_percentage
+    assert checkout.shipping_method is None
     manager = get_plugins_manager(allow_replica=False)
     lines, _ = fetch_checkout_lines(checkout)
     checkout_info = fetch_checkout_info(checkout, lines, manager)
+
+    # when
     recalculate_checkout_discount(manager, checkout_info, lines)
 
-    assert not checkout.discount_name
-    assert not checkout.voucher_code
+    # then
+    # voucher is kept so the discount applies once a delivery method is selected
+    assert checkout.discount_name == voucher_free_shipping.name
+    assert checkout.voucher_code == voucher_free_shipping.code
     assert checkout.discount == zero_money(checkout.channel.currency_code)
 
 
