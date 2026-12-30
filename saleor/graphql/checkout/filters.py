@@ -6,7 +6,8 @@ from django.db.models import Exists, OuterRef, Q
 
 from ...account.models import User
 from ...checkout.models import Checkout
-from ...payment.models import Payment
+from ...payment import TransactionEventType
+from ...payment.models import Payment, TransactionEvent, TransactionItem
 from ..channel.filters import get_currency_from_filter_data
 from ..channel.types import Channel
 from ..core.doc_category import DOC_CATEGORY_CHECKOUT
@@ -97,6 +98,22 @@ def filter_channels(qs, _, values):
     return qs
 
 
+def filter_has_failed_payment(qs, _, value):
+    """Filter checkouts by having any failed authorization or charge attempt."""
+    failed_events = TransactionEvent.objects.using(qs.db).filter(
+        transaction_id=OuterRef("pk"),
+        type__in=[
+            TransactionEventType.AUTHORIZATION_FAILURE,
+            TransactionEventType.CHARGE_FAILURE,
+        ],
+    )
+    transactions = TransactionItem.objects.using(qs.db).filter(
+        Exists(failed_events), checkout_id=OuterRef("token")
+    )
+    lookup = Exists(transactions)
+    return qs.filter(lookup if value else ~lookup)
+
+
 def filter_checkout_search(qs, _, value):
     if payment_id := get_payment_id_from_query(value):
         return filter_checkout_by_payment(qs, payment_id)
@@ -120,6 +137,17 @@ def filter_checkout_search(qs, _, value):
 
     payments = Payment.objects.using(qs.db).filter(psp_reference=value).values("id")
     filter_option |= Q(Exists(payments.filter(checkout_id=OuterRef("token"))))
+
+    # Email provided directly on the checkout, e.g. by a guest customer.
+    filter_option |= Q(email__ilike=value)
+
+    events = TransactionEvent.objects.using(qs.db).filter(
+        transaction_id=OuterRef("pk"), psp_reference=value
+    )
+    transactions = TransactionItem.objects.using(qs.db).filter(
+        Q(psp_reference=value) | Q(Exists(events)), checkout_id=OuterRef("token")
+    )
+    filter_option |= Q(Exists(transactions))
 
     return qs.filter(filter_option)
 
@@ -154,6 +182,7 @@ class CheckoutFilter(MetadataFilterBase):
     charge_status = ListObjectTypeFilter(
         input_class=CheckoutChargeStatusEnum, method=filter_charge_status
     )
+    has_failed_payment = django_filters.BooleanFilter(method=filter_has_failed_payment)
 
     class Meta:
         model = Checkout

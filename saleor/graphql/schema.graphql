@@ -17389,6 +17389,7 @@ input CheckoutFilterInput @doc(category: "Checkout") {
   updatedAt: DateRangeInput
   authorizeStatus: [CheckoutAuthorizeStatusEnum!]
   chargeStatus: [CheckoutChargeStatusEnum!]
+  hasFailedPayment: Boolean
 }
 
 type CheckoutLineCountableConnection @doc(category: "Checkout") {

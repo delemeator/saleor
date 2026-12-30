@@ -11,6 +11,7 @@ from prices import Money
 from ....account.models import User
 from ....checkout.models import Checkout
 from ....checkout.payment_utils import update_checkout_payment_statuses
+from ....payment import TransactionEventType
 from ....payment.models import ChargeStatus, Payment
 from ...core.connection import where_filter_qs
 from ...tests.utils import get_graphql_content
@@ -444,6 +445,131 @@ def test_checkouts_query_with_filter_search_by_token(
 
     # when
     response = staff_api_client.post_graphql(CHECKOUT_QUERY_WITH_FILTER, variables)
+
+    # then
+    content = get_graphql_content(response)
+    assert content["data"]["checkouts"]["totalCount"] == 1
+
+
+@pytest.mark.parametrize(
+    "search", ["guest@example.com", "GUEST@", "transaction-psp", "event-psp"]
+)
+def test_checkouts_query_with_filter_search_by_guest_email_and_transaction_psp(
+    search,
+    staff_api_client,
+    permission_manage_checkouts,
+    transaction_item_generator,
+    channel_USD,
+):
+    # given
+    guest_checkout, other_checkout = Checkout.objects.bulk_create(
+        [
+            Checkout(channel=channel_USD, currency="USD", email="guest@example.com"),
+            Checkout(channel=channel_USD, currency="USD", email="other@example.com"),
+        ]
+    )
+    transaction = transaction_item_generator(
+        checkout_id=guest_checkout.pk, psp_reference="transaction-psp"
+    )
+    transaction.events.create(
+        type=TransactionEventType.AUTHORIZATION_FAILURE,
+        psp_reference="event-psp",
+        currency=transaction.currency,
+    )
+    transaction_item_generator(
+        checkout_id=other_checkout.pk, psp_reference="other-transaction-psp"
+    )
+    staff_api_client.user.user_permissions.add(permission_manage_checkouts)
+
+    # when
+    response = staff_api_client.post_graphql(
+        CHECKOUT_QUERY_WITH_FILTER, {"filter": {"search": search}}
+    )
+
+    # then
+    content = get_graphql_content(response)
+    assert [edge["node"]["id"] for edge in content["data"]["checkouts"]["edges"]] == [
+        graphene.Node.to_global_id("Checkout", guest_checkout.pk)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("event_type", "message", "has_failed_payment"),
+    [
+        (TransactionEventType.AUTHORIZATION_FAILURE, "Refused", True),
+        (TransactionEventType.AUTHORIZATION_FAILURE, "OFFER_CLOSED", True),
+        (TransactionEventType.CHARGE_FAILURE, "Refused", True),
+        (TransactionEventType.AUTHORIZATION_SUCCESS, "", False),
+        (TransactionEventType.CHARGE_SUCCESS, "", False),
+        (TransactionEventType.REFUND_FAILURE, "Refused", False),
+        (TransactionEventType.CANCEL_FAILURE, "Refused", False),
+    ],
+)
+def test_checkouts_query_with_filter_has_failed_payment(
+    event_type,
+    message,
+    has_failed_payment,
+    staff_api_client,
+    permission_manage_checkouts,
+    transaction_item_generator,
+    channel_USD,
+):
+    # given
+    checkout_with_event, checkout_without_payment = Checkout.objects.bulk_create(
+        [
+            Checkout(channel=channel_USD, currency="USD"),
+            Checkout(channel=channel_USD, currency="USD"),
+        ]
+    )
+    transaction = transaction_item_generator(checkout_id=checkout_with_event.pk)
+    transaction.events.create(
+        type=event_type, message=message, currency=transaction.currency
+    )
+    staff_api_client.user.user_permissions.add(permission_manage_checkouts)
+
+    # when
+    failed_response = staff_api_client.post_graphql(
+        CHECKOUT_QUERY_WITH_FILTER, {"filter": {"hasFailedPayment": True}}
+    )
+    not_failed_response = staff_api_client.post_graphql(
+        CHECKOUT_QUERY_WITH_FILTER, {"filter": {"hasFailedPayment": False}}
+    )
+
+    # then
+    failed = get_graphql_content(failed_response)["data"]["checkouts"]
+    not_failed = get_graphql_content(not_failed_response)["data"]["checkouts"]
+    with_event_id = graphene.Node.to_global_id("Checkout", checkout_with_event.pk)
+    without_payment_id = graphene.Node.to_global_id(
+        "Checkout", checkout_without_payment.pk
+    )
+    expected_failed = {with_event_id} if has_failed_payment else set()
+    expected_not_failed = {with_event_id, without_payment_id} - expected_failed
+    assert {edge["node"]["id"] for edge in failed["edges"]} == expected_failed
+    assert {edge["node"]["id"] for edge in not_failed["edges"]} == expected_not_failed
+
+
+def test_checkouts_query_with_filter_has_failed_payment_returns_checkout_once(
+    checkout,
+    staff_api_client,
+    permission_manage_checkouts,
+    transaction_item_generator,
+):
+    # given
+    for psp_reference in ["psp-1", "psp-2"]:
+        transaction = transaction_item_generator(
+            checkout_id=checkout.pk, psp_reference=psp_reference
+        )
+        for _ in range(2):
+            transaction.events.create(
+                type=TransactionEventType.AUTHORIZATION_FAILURE,
+                currency=transaction.currency,
+            )
+    staff_api_client.user.user_permissions.add(permission_manage_checkouts)
+
+    # when
+    response = staff_api_client.post_graphql(
+        CHECKOUT_QUERY_WITH_FILTER, {"filter": {"hasFailedPayment": True}}
+    )
 
     # then
     content = get_graphql_content(response)
